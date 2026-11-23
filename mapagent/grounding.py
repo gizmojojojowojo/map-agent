@@ -1,20 +1,13 @@
-"""Check that an answer only states sites and figures the evidence contains.
+"""Numeric diagnostics for evaluation, not a factual grounding guarantee.
 
-Evidence is the question, earlier turns of the conversation, the tool inputs and the
-tool results. An answer number is supported when some evidence number rounds to it
-at the answer's precision: 1,086 acres is supported by 1086.4, and "under 1 mile" by
-an input of 0.99. Whole numbers up to 10 are always allowed, since answers count
-things ("the 3 largest", "2 sites").
-
-This catches invented figures and site IDs. It cannot catch a supported number put
-in the wrong place, such as one site's acreage given for another.
+Callers must supply only trusted evidence. Production answers use record templates
+because matching a number cannot establish its meaning or its association to a site.
 """
 import re
 
 # Fixture IDs such as W-001, and parcel numbers. Road names such as I-76 or US-85 are not IDs.
 SITE_ID = re.compile(r"\b(?!(?:I|US|CO|SH|SR|CR)-)[A-Z]{1,3}-\d{2,}\b|\b\d{9,}\b")
 NUMBER = re.compile(r"(?<![\w.\-])-?\d[\d,]*(?:\.\d+)?")
-SMALL = 10
 
 
 def numbers(text):
@@ -33,8 +26,6 @@ def numbers(text):
 
 
 def supported(value, places, evidence):
-    if places == 0 and value.is_integer() and 0 <= value <= SMALL:
-        return True
     return any(round(e, places) == value or abs(e - value) < 1e-9 for e in evidence)
 
 

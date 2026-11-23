@@ -38,6 +38,7 @@
   <button id="restart" type="button" hidden>Start a new conversation</button>
   <ul id="earlier" aria-label="Earlier questions"></ul>
   <p id="answer" role="status"></p>
+  <details id="citations" hidden><summary>Supporting records</summary><div id="citation-records"></div></details>
   <p id="check" hidden></p>
   <p id="boundary"></p>
   <div id="trace"></div>
@@ -75,6 +76,8 @@ $('restart').addEventListener('click', () => {
 $('ask').addEventListener('submit', async event => {
   event.preventDefault();
   const question = $('question').value;
+  $('citations').hidden=true;
+  $('citation-records').replaceChildren();
   $('answer').textContent = 'Working…';
   $('boundary').textContent = $('trace').textContent = '';
   $('check').hidden = true;
@@ -87,6 +90,14 @@ $('ask').addEventListener('submit', async event => {
     }
     const result = await response.json();
     $('answer').textContent = result.answer;
+    $('citation-records').replaceChildren();
+    $('citations').hidden=!(result.citations||[]).length;
+    for(const citation of result.citations||[]){
+      const row=document.createElement('details'),title=document.createElement('summary'),record=document.createElement('pre');
+      title.textContent=citation.site_id+' · returned record';
+      record.textContent=JSON.stringify(citation.record,null,2)+'\nSHA-256: '+citation.sha256;
+      row.append(title,record);$('citation-records').append(row);
+    }
     if (result.grounding && !result.grounding.ok) {
       $('check').textContent = `Check this answer: it mentions ${result.grounding.unsupported.join(', ')}, which the data lookups did not return.`;
       $('check').hidden = false;

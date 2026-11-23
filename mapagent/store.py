@@ -4,17 +4,32 @@ MemoryStore runs on the synthetic fixture with no database; tests and evals use 
 PostgisStore runs the same three queries against PostGIS.
 """
 import difflib
+import hashlib
+from functools import partial
 import json
 import math
 import re
 from pathlib import Path
 from typing import Protocol
 
+from shapely.geometry import Point, shape
+from shapely import transform
+from pyproj import Transformer
+
 from .models import SearchSites, SiteFilters, SitesNear
 
 FIXTURE = Path(__file__).resolve().parents[1] / "data/fixture.json"
-SORTS = {"acres": ("acres", True), "power": ("power_miles", False), "highway": ("highway_miles", False)}
+SORTS = {"acres": ("acres", True), "smallest": ("acres", False), "power": ("power_miles", False), "highway": ("highway_miles", False)}
 METERS_PER_MILE = 1609.344
+PROJECT = partial(Transformer.from_crs(4326,32613,always_xy=True).transform,errcheck=True)
+DISTANCE_METHOD = "Point to parcel polygon, WGS 84 / UTM zone 13N (EPSG:32613), metres converted to miles. Colorado coverage only."
+
+
+class SiteRows(list):
+    def __init__(self, rows, total_matches):
+        super().__init__(rows)
+        self.total_matches = total_matches
+
 ABBREVIATIONS = {"ft": "fort", "mt": "mount", "st": "saint"}
 RANGES = (("acres", "min_acres", "max_acres"), ("power_miles", "min_power_miles", "max_power_miles"),
           ("highway_miles", "min_highway_miles", "max_highway_miles"))
@@ -35,7 +50,7 @@ def miles_between(lat1, lon1, lat2, lon2):
 def normalize_place(name):
     """Lower-case, drop punctuation and expand common abbreviations: 'Ft. Morgan, CO' -> 'fort morgan'.
 
-    Anything after a comma is dropped, so a state or county qualifier is ignored.
+    Qualifiers are checked separately by match_places before matching this name.
     """
     words = re.sub(r"[^\w\s]", " ", name.split(",")[0].lower()).split()
     return " ".join(ABBREVIATIONS.get(w, w) for w in words)
@@ -55,7 +70,17 @@ def match_places(places, name):
 
     Several places can share a name, such as two Twin Lakes in different counties; all are returned.
     """
-    wanted = normalize_place(name)
+    parts = [p.strip() for p in name.split(',')]
+    # Dataset coverage is Colorado. Never silently discard an explicit qualifier.
+    for qualifier in parts[1:]:
+        q = qualifier.casefold()
+        if q in ('co','colorado','usa','us','united states'):
+            continue
+        if q.endswith(' county'):
+            places = [p for p in places if p.get('county','').casefold() == q[:-7].strip()]
+        else:
+            return []
+    wanted = normalize_place(parts[0])
     places = sorted(places, key=lambda p: (p["name"], p.get("county", "")))
     exact = [p for p in places if wanted in place_keys(p["name"])]
     if exact:
@@ -70,9 +95,9 @@ def match_places(places, name):
 def matches(site, filters: SiteFilters):
     for column, low, high in RANGES:
         minimum, maximum = getattr(filters, low), getattr(filters, high)
-        if minimum is not None and site[column] < minimum:
+        if minimum is not None and (site.get(column) is None or (site[column] <= minimum if low in filters.strict_limits else site[column] < minimum)):
             return False
-        if maximum is not None and site[column] > maximum:
+        if maximum is not None and (site.get(column) is None or (site[column] >= maximum if high in filters.strict_limits else site[column] > maximum)):
             return False
     county = site["county"].lower()
     if filters.counties and county not in {c.lower() for c in filters.counties}:
@@ -81,27 +106,32 @@ def matches(site, filters: SiteFilters):
 
 
 class MemoryStore:
-    """Fixture-backed store. Distances are measured to the site's centre point."""
+    """Fixture-backed store. Distances use the same projected parcel polygons as PostGIS."""
 
     def __init__(self, path=FIXTURE):
-        data = json.loads(Path(path).read_text())
+        raw = Path(path).read_bytes()
+        data = json.loads(raw)
         self.sites, self.places = data["sites"], data["places"]
+        self.polygons = {s["site_id"]: transform(shape(s["geometry"]),PROJECT,interleaved=False) for s in self.sites}
+        self.dataset_id = hashlib.sha256(raw).hexdigest()
 
     def search(self, criteria):
         rows = [s for s in self.sites if matches(s, criteria)]
         key, descending = SORTS[criteria.sort_by]
-        rows.sort(key=lambda s: (-s[key] if descending else s[key], s["site_id"]))
-        return rows[:criteria.limit]
+        rows.sort(key=lambda s: (s.get(key) is None, 0 if s.get(key) is None else -s[key] if descending else s[key], s["site_id"]))
+        return SiteRows(rows[:criteria.limit],len(rows))
 
     def near(self, request):
         rows = []
         points = [(request.latitude, request.longitude), *((p.latitude, p.longitude) for p in request.more_points)]
+        projected=[Point(*PROJECT(lon,lat)) for lat,lon in points]
         for s in self.sites:
-            d = min(miles_between(lat, lon, s["latitude"], s["longitude"]) for lat, lon in points)
-            if d <= request.radius_miles and matches(s, request):
-                rows.append({**s, "distance_miles": round(d, 2)})
+            if not matches(s, request):continue
+            d = min(self.polygons[s["site_id"]].distance(point)/METERS_PER_MILE for point in projected)
+            if d <= request.radius_miles:
+                rows.append({**s, "distance_miles": d})
         rows.sort(key=lambda s: (s["distance_miles"], s["site_id"]))
-        return rows[:request.limit]
+        return SiteRows(rows[:request.limit],len(rows))
 
     def geocode(self, name):
         return match_places(self.places, name)
@@ -110,13 +140,12 @@ class MemoryStore:
 class PostgisStore:
     """PostGIS-backed store for the schema in sql/001_schema.sql.
 
-    Distances are measured to the site polygon, so results near a radius edge can
-    differ slightly from MemoryStore.
+    Distances use the same EPSG:32613 point-to-polygon method as MemoryStore.
     """
     COLUMNS = ("site_id, county, acres, power_miles, highway_miles, "
                "ST_Y(ST_PointOnSurface(geom)) AS latitude, ST_X(ST_PointOnSurface(geom)) AS longitude, "
                "ST_AsGeoJSON(geom, 6)::jsonb AS geometry")
-    ORDER = {"acres": "acres DESC", "power": "power_miles ASC", "highway": "highway_miles ASC"}
+    ORDER = {"acres": "acres DESC NULLS LAST", "smallest": "acres ASC NULLS LAST", "power": "power_miles ASC NULLS LAST", "highway": "highway_miles ASC NULLS LAST"}
 
     def __init__(self, database_url):
         import psycopg
@@ -129,7 +158,7 @@ class PostgisStore:
         """SQL conditions and parameters for the shared filters. Column names come from RANGES, never from input."""
         where, params = [], []
         for column, low, high in RANGES:
-            for operator, value in ((">=", getattr(filters, low)), ("<=", getattr(filters, high))):
+            for operator, value in ((">" if low in filters.strict_limits else ">=", getattr(filters, low)), ("<" if high in filters.strict_limits else "<=", getattr(filters, high))):
                 if value is not None:
                     where.append(f"{column} {operator} %s")
                     params.append(value)
@@ -143,24 +172,29 @@ class PostgisStore:
 
     def search(self, criteria):
         where, params = self._where(criteria)
-        query = (f"SELECT {self.COLUMNS} FROM map_agent.sites WHERE {' AND '.join(where) or 'true'} "
+        query = (f"SELECT {self.COLUMNS}, count(*) OVER() AS total_matches FROM map_agent.sites WHERE {' AND '.join(where) or 'true'} "
                  f"ORDER BY {self.ORDER[criteria.sort_by]}, site_id LIMIT %s")
-        return self.connection.execute(query, [*params, criteria.limit]).fetchall()
+        rows = self.connection.execute(query, [*params, criteria.limit]).fetchall()
+        return SiteRows(rows, rows[0]["total_matches"] if rows else 0)
 
     def near(self, request):
-        point = "ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography"
+        point = "ST_Transform(ST_SetSRID(ST_MakePoint(%s, %s), 4326),32613)"
         lonlats = [(request.longitude, request.latitude), *((p.longitude, p.latitude) for p in request.more_points)]
-        distances = ", ".join(f"ST_Distance(geom::geography, {point})" for _ in lonlats)
+        distances = ", ".join(f"ST_Distance(ST_Transform(geom,32613), {point})" for _ in lonlats)
         distance = f"LEAST({distances})" if len(lonlats) > 1 else distances
-        within = " OR ".join(f"ST_DWithin(geom::geography, {point}, %s)" for _ in lonlats)
+        within = " OR ".join(f"ST_DWithin(ST_Transform(geom,32613), {point}, %s)" for _ in lonlats)
         radius = request.radius_miles * METERS_PER_MILE
         where, params = self._where(request)
-        query = (f"SELECT {self.COLUMNS}, round(({distance} / {METERS_PER_MILE})::numeric, 2)::float AS distance_miles "
+        query = (f"SELECT {self.COLUMNS}, count(*) OVER() AS total_matches, ({distance} / {METERS_PER_MILE}) AS distance_miles "
                  f"FROM map_agent.sites WHERE {' AND '.join([f'({within})', *where])} "
                  "ORDER BY distance_miles, site_id LIMIT %s")
         distance_params = [value for lonlat in lonlats for value in lonlat]
         within_params = [value for lonlat in lonlats for value in (*lonlat, radius)]
-        return self.connection.execute(query, [*distance_params, *within_params, *params, request.limit]).fetchall()
+        rows = self.connection.execute(query, [*distance_params, *within_params, *params, request.limit]).fetchall()
+        return SiteRows(rows, rows[0]["total_matches"] if rows else 0)
+
+    def health(self):
+        self.connection.execute("SELECT 1").fetchone()
 
     def geocode(self, name):
         """Match in Python, like MemoryStore. There are few places, and one matcher keeps the stores identical."""

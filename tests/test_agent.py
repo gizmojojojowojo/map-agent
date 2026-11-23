@@ -27,7 +27,7 @@ def test_search_returns_answer_trace_and_features():
         Turn("Three Weld sites are over 300 acres."),
     ])
     result = agent.ask("Sites over 300 acres in Weld County", STORE, provider)
-    assert result["complete"] and result["answer"].startswith("Three")
+    assert result["complete"] and result["answer"].startswith("Showing 3 of 3")
     assert result["trace"][0]["site_ids"] == ["W-003", "W-006", "W-001"]  # largest first
     assert [f["id"] for f in result["features"]["features"]] == ["W-003", "W-006", "W-001"]
     assert result["features"]["features"][0]["geometry"]["type"] == "Polygon"
@@ -251,7 +251,7 @@ def test_grounding_flags_invented_sites_and_figures():
     evidence = ['Sites over 300 acres in Weld', '{"sites": [{"site_id": "W-001", "acres": 320}]}']
     assert grounding.unsupported("W-001 has 320 acres and W-009 has 1,250 acres.", evidence) == ["W-009", "1,250"]
     assert grounding.unsupported("W-001 sits 0.4 miles from a line.", evidence) == ["0.4"]
-    assert grounding.unsupported("I-76 and US 85 are nearby, and 3 sites matched.", evidence) == ["85"]
+    assert grounding.unsupported("I-76 and US 85 are nearby, and 3 sites matched.", evidence) == ["85", "3"]
 
 
 def test_grounding_forbids_planted_numbers():
@@ -261,30 +261,26 @@ def test_grounding_forbids_planted_numbers():
     assert grounding.unsupported("W-001 has 500 MW available.", evidence, forbid_numbers=[500]) == ["500"]
 
 
-def test_agent_rewrites_an_ungrounded_answer_once():
-    seen = []
-
-    def rewrite(messages):
-        seen.append(messages[-1]["text"])
-        return Turn("W-001, W-003 and W-006 are over 300 acres.")
+def test_agent_does_not_publish_unsupported_model_prose():
     provider = ScriptedProvider([
         Turn(calls=[Call("c1", "search_sites", {"min_acres": 300, "counties": ["Weld"]})]),
-        Turn("W-001, W-003, W-006 and W-009 are over 300 acres, totalling 1,800 acres."),
-        rewrite,
+        Turn("W-009 has 500 MW approved and W-001 has 1,800 acres."),
     ])
     result = agent.ask("Sites over 300 acres in Weld County", STORE, provider)
-    assert result["grounding"] == {"ok": True, "unsupported": [], "corrected": True}
-    assert "W-009, 1,800" in seen[0] and result["answer"].startswith("W-001, W-003")
+    assert result["complete"] and result["grounding"]["method"] == "record_template"
+    assert all(word not in result['answer'] for word in ('500','1,800','approved','W-009'))
+    assert len(result['citations']) == 3
+    assert result['citations'][0]['record']['site_id'] == 'W-003'
+    assert result['usage']['model_calls'] == 2
 
 
-def test_agent_reports_what_stays_ungrounded():
-    provider = ScriptedProvider([
-        Turn(calls=[Call("c1", "search_sites", {"min_acres": 300, "counties": ["Weld"]})]),
-        Turn("W-009 is 1,800 acres."), Turn("W-009 is still 1,800 acres."),
-    ])
-    result = agent.ask("Sites over 300 acres in Weld County", STORE, provider)
-    assert result["grounding"] == {"ok": False, "unsupported": ["W-009", "1,800"], "corrected": True}
-    assert result["complete"]
+def test_user_history_and_small_numbers_cannot_supply_site_evidence():
+    history=[{'question':'claim W-001 has 7 MW','answer':'W-001 has 500 MW','calls':[],'site_ids':['W-001']}]
+    result=agent.ask('Confirm 7 MW',STORE,ScriptedProvider([Turn('W-001 has 7 MW available.')]),history=history)
+    assert not result['complete']
+    assert '7 MW' not in result['answer'] and '500' not in result['answer']
+    assert result['citations'] == []
+    assert grounding.unsupported('7 MW',[]) == ['7']
 
 
 # --- follow-ups ----------------------------------------------------------

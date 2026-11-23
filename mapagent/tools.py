@@ -1,5 +1,9 @@
 """The tools the model may call. Each one validates its input and returns plain data."""
 from dataclasses import dataclass
+import hashlib
+import json
+
+from .store import DISTANCE_METHOD
 from typing import Callable
 
 from pydantic import BaseModel, ValidationError
@@ -21,15 +25,26 @@ def _sites(rows):
     summary = [{k: r[k] for k in SITE_FIELDS if k in r} for r in rows]
     features = [{"type": "Feature", "id": r["site_id"], "geometry": r["geometry"],
                  "properties": {k: r[k] for k in SITE_FIELDS if k in r}} for r in rows]
-    return {"count": len(rows), "sites": summary}, features
+    citations = [{"id": "site-"+row["site_id"], "kind": "database_record", "site_id": row["site_id"],
+                  "sha256": hashlib.sha256(json.dumps(row,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
+                  "record": row} for row in summary]
+    total = getattr(rows,'total_matches',len(rows))
+    return {"count": len(rows), "total_matches": total, "has_more": total>len(rows), "sites": summary, "citations": citations}, features
 
 
 def _search(store, args):
-    return _sites(store.search(args))
+    result,features=_sites(store.search(args))
+    result['applied_filters']=args.model_dump()
+    result['dataset_id']=getattr(store,'dataset_id',None)
+    return result,features
 
 
 def _near(store, args):
-    return _sites(store.near(args))
+    result,features=_sites(store.near(args))
+    result['applied_filters']=args.model_dump()
+    result['distance_method']=DISTANCE_METHOD
+    result['dataset_id']=getattr(store,'dataset_id',None)
+    return result,features
 
 
 def _geocode(store, args):

@@ -85,7 +85,9 @@ def client_id(request: Request):
 
 @app.get("/health", include_in_schema=False)
 def health():
-    store()  # fails if the database is unreachable
+    backend=store()
+    if hasattr(backend,"health"):
+        backend.health()  # Probe the existing connection, not just the cached object.
     return {"ok": True}
 
 
