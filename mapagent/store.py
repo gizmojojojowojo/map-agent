@@ -114,6 +114,14 @@ class MemoryStore:
         self.sites, self.places = data["sites"], data["places"]
         self.polygons = {s["site_id"]: transform(shape(s["geometry"]),PROJECT,interleaved=False) for s in self.sites}
         self.dataset_id = hashlib.sha256(raw).hexdigest()
+        self.coverage = {
+            "counties": sorted({s["county"] for s in self.sites}),
+            "minimum_acres": data.get("min_acres"),
+            "built": data.get("built"),
+            "synthetic": data.get("synthetic"),
+            "sources": data.get("sources", {}),
+            "site_count": len(self.sites),
+        }
 
     def search(self, criteria):
         rows = [s for s in self.sites if matches(s, criteria)]

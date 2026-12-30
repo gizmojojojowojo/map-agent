@@ -139,6 +139,14 @@ def verified_summary(result, places):
     text=f"Showing {result['count']} of {result['total_matches']} matching sites, {order}. Applied filters: {applied}."
     if sites:text+=' First sites: '+sites+'.'
     if result['has_more']:text+=' The map shows this subset; narrow the filters to see other matches.'
+    coverage=result.get('coverage',{})
+    detail=[]
+    if coverage.get('synthetic') is True:detail.append('synthetic demonstration data')
+    if coverage.get('counties'):detail.append('counties: '+', '.join(coverage['counties']))
+    if coverage.get('minimum_acres') is not None:detail.append(f"parcels of at least {coverage['minimum_acres']:g} acres")
+    if coverage.get('built'):detail.append('built '+coverage['built'])
+    text+=' Results cover the loaded inventory only.'
+    if detail:text+=' Inventory coverage: '+'; '.join(detail)+'.'
     return text,True
 
 

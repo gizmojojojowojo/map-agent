@@ -39,3 +39,16 @@ def test_radius_uses_parcel_boundary_not_center():
     result=store.near(SitesNear(latitude=lat,longitude=lon,radius_miles=.001))
     assert result[0]['site_id']==site['site_id'] and result[0]['distance_miles']<.001
     assert all(__import__('math').isfinite(v) for v in PROJECT(lon,lat))
+
+
+def test_inventory_floor_is_disclosed_below_requested_acreage(tmp_path):
+    from mapagent.agent import verified_summary
+    from mapagent.store import FIXTURE
+    data=json.loads(FIXTURE.read_text())
+    data.update(min_acres=80,built='2026-11-23',synthetic=False,sources={'parcels':'https://example.org/parcels'})
+    path=tmp_path/'inventory.json';path.write_text(json.dumps(data))
+    result,_=tools.call(MemoryStore(path),'search_sites',{'min_acres':20.5,'limit':3})
+    text,complete=verified_summary(result,[])
+    assert complete and 'parcels of at least 80 acres' in text
+    assert 'loaded inventory only' in text and 'built 2026-11-23' in text
+    assert result['coverage']['sources']==data['sources']

@@ -36,6 +36,7 @@ def _search(store, args):
     result,features=_sites(store.search(args))
     result['applied_filters']=args.model_dump()
     result['dataset_id']=getattr(store,'dataset_id',None)
+    result['coverage']=getattr(store,'coverage',{})
     return result,features
 
 
@@ -44,6 +45,7 @@ def _near(store, args):
     result['applied_filters']=args.model_dump()
     result['distance_method']=DISTANCE_METHOD
     result['dataset_id']=getattr(store,'dataset_id',None)
+    result['coverage']=getattr(store,'coverage',{})
     return result,features
 
 
